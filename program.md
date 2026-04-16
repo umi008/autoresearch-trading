@@ -142,6 +142,14 @@ series = get_ta_column(result, 'STOCHk')
 if series.isna().all():  # ✅ Verificar NaN en lugar de .empty
 ```
 
+> **CRITICAL RULES FOR STRATEGY.PY GENERATION:**
+> 1. **NO LOOKAHEAD BIAS:** NEVER use negative values in `.shift()` or `.rolling()`. You cannot access future rows. 
+> 2. **VECTORBT EVENT LOGIC:** `vectorbt` expects discrete event signals (1 for entry, -1 for exit), NOT continuous state arrays. Do not use loops to fill future rows with 1s.
+> 3. **TIME-BASED EXITS:** If a maximum holding period is required (e.g., N bars), generate the exit signal by shifting the entry signal forward: `time_exit = long_entry.shift(N)`.
+> 4. **REALISTIC EXECUTION:** To simulate realistic market entries on the NEXT open after a signal, the final signal series MUST be shifted by 1 at the very end of the `generate_signals` function: `signal = signal.shift(1).fillna(0).astype(int)`.
+> 5. **DATA LEAKAGE:** Do not use `df['close']` of the current bar to confirm breakouts if the trade is executed on the same bar without a `shift(1)`.
+
+
 ## Loop del Agente
 
 ```

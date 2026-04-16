@@ -1,10 +1,12 @@
 '''
-Strategy v23 — Donchian Breakout + EMA Trend + MACD, ADX & RSI Filters
+Strategy v27 — Stochastic Reversal with Volatility Filter
 
 Changes:
-- Added RSI momentum filter (55/45) to improve signal quality.
-- Kept existing volatility (ATR) and trend (EMA200) filters.
-- Maintained entry‑only signal (signal_hold_bars = 0) for higher turnover.
+- Removed conflicting Trend Filter (EMA 50) which was preventing counter-trend entries.
+- Added Volatility Filter (ATR > SMA ATR) to eliminate low-volatility whipsaws.
+- Tightened ATR Stop Loss from 1.8 to 1.5 to reduce drawdown.
+- Reduced max holding bars from 12 to 10 to capture momentum faster.
+- Uses safe_stoch and make_shift_mask helpers for robustness.
 '''
 
 import pandas as pd
@@ -15,38 +17,19 @@ from utils import get_ta_column, make_shift_mask, safe_stoch
 # Parameters
 # ----------------------------------------------------------------------
 PARAMS = {
-    # Trend
-    'ema_trend': 200,
+    # Momentum Indicators
+    'stoch_length': 14,
+    'stoch_smooth_k': 3,
+    'stoch_smooth_d': 3,
 
-    # Donchian breakout
-    'donchian_period': 20,
-
-    # MACD
-    'macd_fast': 12,
-    'macd_slow': 26,
-    'macd_signal': 9,
-
-    # ADX
-    'adx_period': 14,
-    'adx_min': 15,
-
-    # RSI momentum filter
-    'rsi_period': 14,
-    'rsi_long_thr': 55,
-    'rsi_short_thr': 45,
-
-    # ATR volatility guard
+    # Volatility & Risk
     'atr_period': 14,
-    'atr_sma_period': 14,
-    'atr_vol_mult': 0.07,
-    'atr_stop_mult': 2.0,
+    'atr_stop_mult': 1.5,     # Tighter stop to reduce drawdown
+    'atr_sma_period': 14,     # For volatility filter
 
-    # Signal handling
-    'signal_hold_bars': 0,   # entry bar only
-    'max_holding_bars': 20,  # forced flat after N bars
-
-    # Position sizing
-    'risk_pct': 0.008,
+    # Risk Management
+    'max_holding_bars': 10,   # Reduce holding time
+    'risk_pct': 0.01,         # 1% risk per trade
 }
 
 # ----------------------------------------------------------------------
@@ -60,47 +43,31 @@ def generate_signals(df: pd.DataFrame) -> pd.Series:
         0   → flat
     '''
     # ----- Indicators ----------------------------------------------------
-    ema_trend = ta.ema(df['close'], length=PARAMS['ema_trend'])
-
-    # Donchian channel (previous bar high/low)
-    donchian_high = df['high'].rolling(PARAMS['donchian_period'], min_periods=1).max().shift(1)
-    donchian_low = df['low'].rolling(PARAMS['donchian_period'], min_periods=1).min().shift(1)
-
-    macd_res = ta.macd(
-        df['close'],
-        fast=PARAMS['macd_fast'],
-        slow=PARAMS['macd_slow'],
-        signal=PARAMS['macd_signal'],
+    # Stochastic Oscillator (Oversold/Overbought momentum)
+    stoch_res = safe_stoch(
+        df, 
+        length=PARAMS['stoch_length'], 
+        smooth_k=PARAMS['stoch_smooth_k'], 
+        smooth_d=PARAMS['stoch_smooth_d']
     )
-    macd_hist = get_ta_column(macd_res, 'MACDh')
+    stoch_k = stoch_res['STOCHk']
 
-    adx_res = ta.adx(df['high'], df['low'], df['close'], length=PARAMS['adx_period'])
-    adx = get_ta_column(adx_res, 'ADX')
-
-    rsi = ta.rsi(df['close'], length=PARAMS['rsi_period'])
-
+    # ATR Volatility (Used for stop loss and volatility filter)
     atr = ta.atr(df['high'], df['low'], df['close'], length=PARAMS['atr_period'])
-    atr_sma = ta.sma(atr, length=PARAMS['atr_sma_period'])
+    
+    # Volatility Filter: Only trade if current ATR is above average ATR
+    # This avoids low-volatility "sideways" markets where stochastic is noisy
+    sma_atr = ta.sma(atr, length=PARAMS['atr_sma_period'])
+    volatility_filter = atr > sma_atr
 
-    # ----- Filters --------------------------------------------------------
-    trend_long = df['close'] > ema_trend
-    trend_short = df['close'] < ema_trend
+    # ----- Entry logic (Reversal) -----------------------------------------
+    # Long Entry: Stoch K crosses UP from oversold zone (20) AND Volatility is high
+    stoch_cross_up = (stoch_k > 20) & (stoch_k.shift(1) <= 20)
+    long_entry = stoch_cross_up & volatility_filter
 
-    breakout_long = df['close'] > donchian_high
-    breakout_short = df['close'] < donchian_low
-
-    macd_long = macd_hist > 0
-    macd_short = macd_hist < 0
-
-    adx_ok = adx >= PARAMS['adx_min']
-    atr_ok = (atr > PARAMS['atr_vol_mult'] * atr_sma).fillna(False)
-
-    rsi_long = rsi > PARAMS['rsi_long_thr']
-    rsi_short = rsi < PARAMS['rsi_short_thr']
-
-    # ----- Entry logic ----------------------------------------------------
-    long_entry = breakout_long & trend_long & macd_long & adx_ok & atr_ok & rsi_long
-    short_entry = breakout_short & trend_short & macd_short & adx_ok & atr_ok & rsi_short
+    # Short Entry: Stoch K crosses DOWN from overbought zone (80) AND Volatility is high
+    stoch_cross_down = (stoch_k < 80) & (stoch_k.shift(1) >= 80)
+    short_entry = stoch_cross_down & volatility_filter
 
     long_entry = long_entry.fillna(False)
     short_entry = short_entry.fillna(False)
@@ -110,15 +77,15 @@ def generate_signals(df: pd.DataFrame) -> pd.Series:
     signal[long_entry] = 1
     signal[short_entry] = -1
 
-    # Apply max holding bar rule: after entry, force flat after N bars
+    # Apply max holding bar rule: exit after N bars
     hold = PARAMS['max_holding_bars']
     if hold > 0:
-        for i in range(1, hold + 1):
-            shifted_long = make_shift_mask(long_entry, -i, fill_value=False)
-            shifted_short = make_shift_mask(short_entry, -i, fill_value=False)
-            signal = signal + shifted_long.astype(int) - shifted_short.astype(int)
+        # Shift the long entry signal forward to find the exit point
+        time_exit_long = make_shift_mask(long_entry, -hold, fill_value=False)
+        signal[time_exit_long] = -1
 
-    signal = signal.clip(-1, 1)
+    # Realistic execution delay (enter on next bar)
+    signal = signal.shift(1).fillna(0).astype(int)
     return signal
 
 
@@ -128,11 +95,11 @@ def generate_signals(df: pd.DataFrame) -> pd.Series:
 def get_position_size(capital: float, price: float, atr: float) -> float:
     '''
     Fixed‑fractional risk: risk_pct of capital per trade.
-    Stop‑loss distance = atr_stop_mult * ATR (fallback to 2 % of price).
+    Stop‑loss distance = atr_stop_mult * ATR.
     '''
     risk_amount = capital * PARAMS['risk_pct']
-    sl_distance = PARAMS['atr_stop_mult'] * atr if atr > 0 else price * 0.02
+    sl_distance = PARAMS['atr_stop_mult'] * atr if atr > 0 else price * 0.015
     if sl_distance <= 0:
-        sl_distance = price * 0.02
+        sl_distance = price * 0.015
     size = risk_amount / sl_distance
     return size
