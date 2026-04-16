@@ -1,29 +1,45 @@
 # Autoresearch Trading — Arquitectura
 
+## Dos Agentes en el Sistema
+
+Este proyecto opera con **dos tipos de agentes** claramente diferenciados:
+
+| Agente | Ejecuta | Archivos que PUEDE modificar |
+|--------|---------|------------------------------|
+| **Agente Externo** (Humano / Roo Code) | Edición directa de archivos | Cualquier archivo: `strategy.py`, `program.md`, `backtest.py`, documentación, configuración, etc. |
+| **Agente Interno** (`agent.py`) | `uv run python agent.py` (loop autónomo) | **SOLO** `strategy.py` |
+
+---
+
 ## Vista General
 
 ```
-                                          ┌──────────────────┐
-                                          │   Humano         │
-                                          │   (supervisor)   │
-                                          └────────┬─────────┘
-                                                   │ instruye
-                                                   ▼
-                                          ┌──────────────────┐
-                                          │   program.md     │  ← Solo editable por humano
-                                          └────────┬─────────┘
-                                                   │ proporciona contexto
-                                                   ▼
+                                           ┌──────────────────────────────┐
+                                           │   AGENTE EXTERNO             │
+                                           │   Humano / Roo Code          │
+                                           │   (puede editar TODO)        │
+                                           └─────────────┬────────────────┘
+                                                         │ edita cuando quiere
+                                                         ▼
+                                           ┌──────────────────────────────┐
+                                           │   program.md                 │  ← Agente Externo edita
+                                           │   README.md, agents.md       │
+                                           │   backtest.py, data.py       │
+                                           │   (cualquier archivo)        │
+                                           └─────────────┬────────────────┘
+                                                         │ proporciona contexto
+                                                         ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│                              AGENTE LLM                                       │
+│                              AGENTE INTERNO                                   │
+│                                                                               │
 │   ┌──────────────────────────────────────────────────────────────────────┐   │
 │   │                         agent.py                                      │   │
-│   │                      (loop principal)                                 │   │
+│   │                   (loop autónomo — NO-editable)                       │   │
 │   └──────────────────────────────────┬───────────────────────────────────┘   │
 │                                      │                                      │
 │                                      ▼                                      │
 │   ┌──────────────────────────────────────────────────────────────────────┐   │
-│   │                         strategy.py                                   │   │ ← SÓLO editable por agente
+│   │                         strategy.py                                   │   │ ← SÓLO editable por Agente Interno
 │   │                      (estrategia de trading)                          │   │
 │   └──────────────────────────────────┬───────────────────────────────────┘   │
 │                                      │                                      │
@@ -36,18 +52,12 @@
 │  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐         │
 │  │  backtest   │  │    data     │  │   execute   │  │    risk     │         │
 │  │    .py      │  │    .py      │  │    .py      │  │    .py      │         │
-│  └──────┬──────┘  └──────┬──────┘  └──────┬──────┘  └──────┬──────┘         │
-│         │                │                │                │                 │
-│         │                │                │                │                 │
-│         ▼                ▼                ▼                ▼                 │
-│  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐         │
-│  │  vectorbt   │  │   MT5 +     │  │   MT5 +     │  │  métricas   │         │
-│  │  (backtest) │  │   CCXT      │  │   CCXT      │  │  validación │         │
+│  │  (FIJO)     │  │  (FIJO)     │  │  (FIJO)     │  │  (FIJO)     │         │
 │  └─────────────┘  └─────────────┘  └─────────────┘  └─────────────┘         │
 │                                                                               │
 │  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐                          │
-│  │  monitor    │  │   agent.py  │  │  config.py  │                          │
-│  │    .py      │  │  (no-editar)│  │  (secreto)  │                          │
+│  │  monitor    │  │  config.py  │  │  utils.py   │                          │
+│  │    .py      │  │  (FIJO)     │  │  (FIJO)     │                          │
 │  └─────────────┘  └─────────────┘  └─────────────┘                          │
 └──────────────────────────────────────────────────────────────────────────────┘
                                        │
@@ -58,6 +68,8 @@
                     │  (Forex/Gold) │   │ (Binance)    │
                     └──────────────┘   └──────────────┘
 ```
+
+> **Nota:** El Agente Interno opera en un loop autónomo (`uv run python agent.py`) y **NO debe modificar** ningún archivo excepto `strategy.py`. Esto mantiene la métrica `sharpe_wfv` fija y comparable entre experimentos.
 
 ---
 

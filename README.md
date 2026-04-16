@@ -106,18 +106,29 @@ autoresearch/
 └── pyproject.toml          ← Dependencias
 ```
 
+### Dos Agentes en el Sistema
+
+Este proyecto opera con **dos tipos de agentes**:
+
+| Agente | Ejecuta | Archivos que PUEDE modificar |
+|--------|---------|------------------------------|
+| **Agente Externo** (Humano / Roo Code) | `uv run python agent.py --interactive` o edición directa | Cualquier archivo: `strategy.py`, `program.md`, `backtest.py`, documentación, etc. |
+| **Agente Interno** (`agent.py`) | `uv run python agent.py` (loop autónomo) | **SOLO** `strategy.py` |
+
+> ⚠️ El Agente Interno es un loop autónomo que **NO debe modificar** ningún archivo excepto `strategy.py`. Todas las demás restricciones (no modificar `backtest.py`, `data.py`, etc.) aplican para mantener la métrica `sharpe_wfv` fija y comparable.
+
 ### Archivos Editables vs Fijos
 
-| Archivo | Editable por | Propósito |
-|---------|-------------|-----------|
-| `program.md` | Humano | Instrucciones para el agente |
-| `strategy.py` | Agente LLM | Lógica de trading |
-| `backtest.py` | NINGUNO | Métrica fija de comparación |
-| `data.py` | NINGUNO | Interface de datos estable |
-| `execute.py` | NINGUNO | Ejecución predecible |
-| `agent.py` | NINGUNO | Loop principal no mutable |
-| `monitor.py` | NINGUNO | Alertas consistentes |
-| `risk.py` | NINGUNO | Validaciones innegociables |
+| Archivo | Editable por Agente Interno | Propósito |
+|---------|------------------------------|-----------|
+| `strategy.py` | ✅ SÍ | Lógica de trading |
+| `program.md` | ❌ NO | Instrucciones para el humano |
+| `backtest.py` | ❌ NO | Métrica fija de comparación |
+| `data.py` | ❌ NO | Interface de datos estable |
+| `execute.py` | ❌ NO | Ejecución predecible |
+| `agent.py` | ❌ NO | Loop principal no mutable |
+| `monitor.py` | ❌ NO | Alertas consistentes |
+| `risk.py` | ❌ NO | Validaciones innegociables |
 
 ---
 

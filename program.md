@@ -98,6 +98,17 @@ def get_position_size(capital: float, price: float, atr: float) -> float:
 
 5. **Donchian/canales** — NO uses `ta.donchian()` (no existe en pandas_ta).
    - ✅ CORRECTO: `rolling(window=n).max().shift(1)`
+6. Uso de safe_bbands().
+```python
+# ✅ CORRECTO — safe_bbands() retorna un dict, acceder con []
+bb = safe_bbands(df, length=20, std=2.0)
+upper = bb['BBU']  # ← dict key, NO get_ta_column()
+lower = bb['BBL']
+
+# ❌ INCORRECTO — get_ta_column() espera DataFrame, no dict
+upper = get_ta_column(bb, 'BBU')  # → CRASH
+```
+
 
 ### Antipatterns a evitar:
 
