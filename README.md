@@ -1,162 +1,124 @@
 # Autoresearch Trading
 
-> Sistema de investigación autónoma para trading algorítmico — inspirado en [`karpathy/autoresearch`](https://github.com/karpathy/autoresearch).
+A fork of [`karpathy/autoresearch`](https://github.com/karpathy/autoresearch) focused on algorithmic trading.
 
-## Estado del Sistema (2026-04-16)
-
-| Métrica | Valor |
-|---------|-------|
-| Experimentos totales | 116 |
-| Experimentos válidos | 0 |
-| Mejor Sharpe WFV | 0.385 (ID 103, rechado por `< 200 trades`) |
-| Crash rate | ~60% |
-
-### Causas de fallo principales
-
-| Error | Count | Solución aplicada |
-|-------|-------|-------------------|
-| `'dict' object has no attribute 'empty'` | 17 | Doc en `program.md` línea 79+ |
-| `safe_stoch() kwarg 'k'` | 15 | Parámetro correcto: `length=` |
-| `pandas_ta has no attribute 'highest'` | 8 | Usar `rolling().max()` |
-| `safe_bbands() kwarg 'n'` | 12 | Parámetro correcto: `length=` |
-| Syntax errors en código | 4 | El LLM debe generar código válido |
-
-> ⚠️ Los crashes se redujeron agregando instrucciones explícitas en `program.md` y `agent.py`. El sistema necesita una estrategia que pase validaciones (`sharpe_wfv >= 0`, `total_trades >= 200`).
-
-## Archivos no utilizados (candidatos a eliminar)
-
-### Root level:
-
-| Archivo | Razón |
-|---------|-------|
-| `analyze_db.py` | Script temporal de debugging (creado durante esta sesión) |
-| `analysis.ipynb` | Notebook de análisis, no usado en producción |
-| `autoresearch_trading_prompt_v2.md` | Prompt duplicado — `program.md` es la fuente oficial |
-| `prepare.py` | Duplicado — `autoresearch-trading/prepare.py` es el correcto |
-| `train.py` | No referenciado en el loop del agente |
-| `config.py` | Duplicado — `autoresearch-trading/config.py` es el correcto |
-| `$null` | Artefacto de PowerShell (resultado de comando fallido) |
-
-### autoresearch-trading/ (scripts de experimentación):
-
-| Archivo | Razón |
-|---------|-------|
-| `compare_long_prompt.py` | Script de experimentación — útil para tunear prompts pero no en loop |
-| `compare_models.py` | Script de experimentación — útil para comparar LLMs pero no en loop |
-| `test_openrouter.py` | Test de conexión — uso único, puede eliminarse post-config |
-
-Sistema de investigación autónoma para trading algorítmico, inspirado en [`karpathy/autoresearch`](https://github.com/karpathy/autoresearch).
-
-El sistema usa un **agente LLM** que modifica iterativamente una estrategia de trading, la evalúa mediante backtesting con Walk-Forward Validation, y conserva únicamente los cambios que mejoran el Sharpe ratio.
+An autonomous research system that uses an LLM agent to iteratively improve a trading strategy through backtesting with Walk-Forward Validation.
 
 ---
 
-## Assets Operados
+## Assets Operated
 
-### Forex + Metales (via MetaTrader 5)
+### FOREX & Gold (via MetaTrader 5)
 ```
 EURUSD, GBPUSD, USDJPY, AUDUSD, USDCHF, XAUUSD
 ```
 
-**Timeframe principal:** M15 (15 minutos)
+### Crypto (via CCXT)
+```
+BTCUSD, ETHUSD
+```
+
+**Primary Timeframe:** M15 (15 minutes)
 
 ---
 
 ## Quick Start
 
 ```bash
-# 1. Instalar dependencias
+# 1. Install dependencies
 uv sync
 
-# 2. Configurar credenciales
+# 2. Configure credentials
 cp .env.example .env
-# Editar .env con tus API keys
+# Edit .env with your API keys
 
-# 3. Preparar datos históricos
+# 3. Prepare historical data
 uv run python prepare.py
 
-# 4. Ejecutar loop de experimentación
+# 4. Run experimentation loop
 uv run python agent.py
 ```
 
 ---
 
-## Estructura del Proyecto
+## Project Structure
 
 ```
-autoresearch/
-├── program.md              ← Instrucciones para el agente (humano edita)
-├── strategy.py             ← Estrategia de trading (agente modifica)
+autoresearch-trading/
+├── program.md              # Agent instructions (human edits)
+├── strategy.py             # Trading strategy (agent modifies)
 │
-├── backtest.py             ← Motor de backtesting con WFV [FIJO]
-├── data.py                 ← Descarga/caching de datos OHLCV [FIJO]
-├── execute.py              ← Envío de órdenes a MT5 [FIJO]
-├── agent.py                ← Loop principal del autoresearch [FIJO]
-├── monitor.py              ← Métricas + alertas [FIJO]
-├── risk.py                 ← Validaciones de riesgo [FIJO]
-├── config.py               ← Carga de credenciales [FIJO]
+├── backtest.py             # Backtesting engine with WFV [FIXED]
+├── data.py                 # OHLCV data download/caching [FIXED]
+├── execute.py              # Order execution via MT5/CCXT [FIXED]
+├── agent.py                # Main autoresearch loop [FIXED]
+├── monitor.py              # Metrics + alerts [FIXED]
+├── risk.py                 # Risk validations [FIXED]
+├── config.py               # Credential loading [FIXED]
 │
-├── experiments.db          ← SQLite: log de experimentos
-├── best_strategy.py        ← Snapshot del mejor Sharpe
-├── results.tsv             ← Resultados tabulares
+├── experiments.db          # SQLite: experiment log
+├── best_strategy.py        # Snapshot of best Sharpe
+├── results.tsv             # Tabular results
 │
-├── agents.md               ← Roles y responsabilidades del agente
-├── architecture.md          ← Arquitectura del sistema
-├── .env                    ← Credenciales (NO commitear)
-└── pyproject.toml          ← Dependencias
+├── agents.md               # Agent roles and responsibilities
+├── architecture.md         # Detailed system architecture
+├── .env                    # Credentials (DO NOT commit)
+└── pyproject.toml          # Dependencies
 ```
-
-### Dos Agentes en el Sistema
-
-Este proyecto opera con **dos tipos de agentes**:
-
-| Agente | Ejecuta | Archivos que PUEDE modificar |
-|--------|---------|------------------------------|
-| **Agente Externo** (Humano / Roo Code) | `uv run python agent.py --interactive` o edición directa | Cualquier archivo: `strategy.py`, `program.md`, `backtest.py`, documentación, etc. |
-| **Agente Interno** (`agent.py`) | `uv run python agent.py` (loop autónomo) | **SOLO** `strategy.py` |
-
-> ⚠️ El Agente Interno es un loop autónomo que **NO debe modificar** ningún archivo excepto `strategy.py`. Todas las demás restricciones (no modificar `backtest.py`, `data.py`, etc.) aplican para mantener la métrica `sharpe_wfv` fija y comparable.
-
-### Archivos Editables vs Fijos
-
-| Archivo | Editable por Agente Interno | Propósito |
-|---------|------------------------------|-----------|
-| `strategy.py` | ✅ SÍ | Lógica de trading |
-| `program.md` | ❌ NO | Instrucciones para el humano |
-| `backtest.py` | ❌ NO | Métrica fija de comparación |
-| `data.py` | ❌ NO | Interface de datos estable |
-| `execute.py` | ❌ NO | Ejecución predecible |
-| `agent.py` | ❌ NO | Loop principal no mutable |
-| `monitor.py` | ❌ NO | Alertas consistentes |
-| `risk.py` | ❌ NO | Validaciones innegociables |
 
 ---
 
-## Métricas de Validación
+## Two Agents in the System
+
+This project operates with **two types of agents**:
+
+| Agent | Runs | Files it CAN Modify |
+|-------|------|---------------------|
+| **External Agent** (Human / Roo Code) | `uv run python agent.py --interactive` or direct editing | Any file: `strategy.py`, `program.md`, `backtest.py`, docs, etc. |
+| **Internal Agent** (`agent.py`) | `uv run python agent.py` (autonomous loop) | **ONLY** `strategy.py` |
+
+> ⚠️ The Internal Agent is an autonomous loop that **must NOT modify** any file except `strategy.py`. All other restrictions (no modifying `backtest.py`, `data.py`, etc.) exist to keep the `sharpe_wfv` metric fixed and comparable.
+
+### Editable vs Fixed Files
+
+| File | Editable by Internal Agent | Purpose |
+|------|----------------------------|---------|
+| `strategy.py` | ✅ YES | Trading logic |
+| `program.md` | ❌ NO | Instructions for humans |
+| `backtest.py` | ❌ NO | Fixed comparison metric |
+| `data.py` | ❌ NO | Stable data interface |
+| `execute.py` | ❌ NO | Predictable execution |
+| `agent.py` | ❌ NO | Immutable main loop |
+| `monitor.py` | ❌ NO | Consistent alerts |
+| `risk.py` | ❌ NO | Non-negotiable validations |
+
+---
+
+## Metrics
 
 ### Walk-Forward Validation (WFV)
 
-El sistema usa **ventanas deslizantes** en lugar de un split 80/20 estático:
+The system uses **sliding windows** instead of a static 80/20 split:
 
 ```
-Datos:  TRAIN_1 | TEST_1 | TRAIN_2 | TEST_2 | ... | TRAIN_6 | TEST_6
+Data:  TRAIN_1 | TEST_1 | TRAIN_2 | TEST_2 | ... | TRAIN_6 | TEST_6
 
 sharpe_wfv = mean(sharpe_oos_windows) - 0.5 * std(sharpe_oos_windows)
 ```
 
 ### Constraints
 
-| Métrica | Requerimiento | Razón |
-|---------|--------------|-------|
-| `sharpe_wfv` | ≥ 0 | No perder dinero en promedio |
-| `avg_max_drawdown` | < 0.15 | Nunca > 15% drawdown |
-| `total_trades` | ≥ 200 | Significancia estadística |
+| Metric | Requirement | Reason |
+|--------|-------------|--------|
+| `sharpe_wfv` | ≥ 0 | Don't lose money on average |
+| `avg_max_drawdown` | < 0.15 | Never exceed 15% drawdown |
+| `total_trades` | ≥ 200 | Statistical significance |
 
-### Métricas Reportadas
+### Reported Metrics
 
 ```python
 {
-    "sharpe_wfv": 1.31,          # ← MÉTRICA PRINCIPAL
+    "sharpe_wfv": 1.31,          # ← PRIMARY METRIC
     "sharpe_mean_oos": 1.47,
     "sharpe_std_oos": 0.32,
     "avg_max_drawdown": 0.087,
@@ -169,34 +131,38 @@ sharpe_wfv = mean(sharpe_oos_windows) - 0.5 * std(sharpe_oos_windows)
 
 ---
 
-## Configuración
+## Configuration
 
-### Variables de Entorno (.env)
+### Environment Variables (.env)
 
 ```bash
-# LLM (requerido)
+# LLM (required)
 OPENROUTER_API_KEY=sk-or-...
-LLM_MODEL=minimax/minimax-m1  # Modelo gratuito disponible
+LLM_MODEL=minimax/minimax-m1  # Free model available
 
 # MT5 (forex/gold)
 MT5_LOGIN=123456
 MT5_PASSWORD=secret
 MT5_SERVER=Broker-Demo
 
-# Sistema
+# CCXT (crypto)
+CCXT_API_KEY=your_api_key
+CCXT_SECRET=your_secret
+
+# System
 MODE=paper                       # "paper" | "live"
 MAX_DAILY_LOSS_PCT=0.02
 
 # Walk-Forward Validation
 WFV_N_WINDOWS=6
-WFV_TRAIN_BARS=3000              # ~31 días en M15
-WFV_TEST_BARS=1000               # ~10 días en M15
-WFV_STEP_BARS=1000               # desplazamiento entre ventanas
+WFV_TRAIN_BARS=3000              # ~31 days on M15
+WFV_TEST_BARS=1000               # ~10 days on M15
+WFV_STEP_BARS=1000               # offset between windows
 ```
 
 ---
 
-## Dependencias
+## Dependencies
 
 ```toml
 [project]
@@ -204,57 +170,48 @@ name = "autoresearch-trading"
 version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
-    "MetaTrader5",          # data + ejecución forex/gold
-    "vectorbt",             # backtesting vectorizado
+    "MetaTrader5",          # data + forex/gold execution
+    "ccxt",                 # crypto execution
+    "vectorbt",             # vectorized backtesting
     "pandas",
     "numpy",
-    "ta-lib",               # indicadores técnicos
+    "ta-lib",               # technical indicators
     "pandas-ta",
-    "openai",               # cliente LLM (openrouter)
-    "loguru",               # logging estructurado
-    "sqlalchemy",           # ORM para SQLite
+    "openai",               # LLM client (openrouter)
+    "loguru",               # structured logging
+    "sqlalchemy",           # SQLite ORM
     "apscheduler",          # scheduling
-    "python-dotenv",        # variables de entorno
-    "psutil",               # monitoreo de recursos
-    "rich",                 # output bonito en consola
+    "python-dotenv",        # environment variables
+    "psutil",               # resource monitoring
+    "rich",                 # pretty console output
 ]
 ```
 
 ---
 
-## Hardware
+## Design
 
-- **GPU:** RTX 4060 Ti 16GB VRAM
-- **RAM:** 32GB
-- **CPU:** Intel i5-12400F
-- **OS:** Windows (WSL2 o PowerShell)
+Inspired by [`karpathy/autoresearch`](https://github.com/karpathy/autoresearch), the system applies the same principles to trading:
 
----
+1. **Single editable file** — `strategy.py` is the only variable in the loop
+2. **Fixed metrics** — `sharpe_wfv` is immutable for fair comparisons
+3. **Fixed time** — Backtest < 30s for fast iteration (~120 experiments/hour)
+4. **Autonomy** — The agent runs indefinitely without asking
 
-## Diseño
+### Why Walk-Forward Validation
 
-Inspirado en [`karpathy/autoresearch`](https://github.com/karpathy/autoresearch), el sistema aplica los mismos principios al dominio de trading:
+A static 80/20 split is fragile:
+- The strategy may overfit to a specific period
+- There's no way to know if it will work on future data
 
-1. **Un único archivo modificable** — `strategy.py` es la única variable en el loop
-2. **Métricas fijas** — `sharpe_wfv` es inmutable para comparaciones justas
-3. **Tiempo fijo** — Backtest < 30s para iteración rápida (~120 experimentos/hora)
-4. **Autonomía** — El agente corre indefinidamente sin preguntar
-
-### Por qué Walk-Forward Validation
-
-Un split estático 80/20 es frágil:
-- La estrategia puede sobreajustar a un período específico
-- No hay forma de saber si funcionará en datos futuros
-
-WFV es más robusto:
-- Evalúa la estrategia en múltiples ventanas temporales
-- La penalización por varianza (`- 0.5 * std`) premia estrategias estables
-- Más representativo del comportamiento real en producción
+WFV is more robust:
+- Evaluates the strategy across multiple time windows
+- Variance penalty (`- 0.5 * std`) rewards stable strategies
+- More representative of real production behavior
 
 ---
 
-## Documentación Adicional
+## Additional Documentation
 
-- [`agents.md`](agents.md) — Roles y responsabilidades del agente
-- [`architecture.md`](architecture.md) — Arquitectura detallada del sistema
-- [`autoresearch_trading_prompt_v2.md`](autoresearch_trading_prompt_v2.md) — Especificaciones técnicas completas
+- [`agents.md`](agents.md) — Agent roles and responsibilities
+- [`architecture.md`](architecture.md) — Detailed system architecture
