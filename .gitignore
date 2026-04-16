@@ -34,3 +34,5 @@ logs/                   # Log files
 .mypy_cache/
 autoresearch_trading/.env
 autoresearch-trading/.env
+.env
+experiments.db
