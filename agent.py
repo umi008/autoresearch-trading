@@ -200,7 +200,7 @@ def _call_llm(prompt: str, temperature: float = 0.7) -> str:
                 {'role': 'user', 'content': prompt},
             ],
             temperature=temperature,
-            max_tokens=5000,
+            max_tokens=8000,
             timeout=LLM_TIMEOUT,
         )
         msg = response.choices[0].message
@@ -230,6 +230,22 @@ def _parse_llm_response(response: str) -> str:
     '''Extract Python code from LLM response, stripping markdown fences.'''
     if not response:
         return ''
+    # Detect if response is only reasoning/comments (no actual code)
+    has_code_indicators = any(indicator in response for indicator in [
+        'def ', 'import ', 'pd.', 'pandas', 'generate_signals', 'get_position_size',
+        'PARAMS', 'return ', '# '
+    ])
+    if not has_code_indicators:
+        # Check if generate_signals appears anywhere in response (even in reasoning)
+        if 'generate_signals' in response:
+            # Extract the portion after generate_signals mention
+            idx = response.find('generate_signals')
+            potential_code = response[idx:]
+            if len(potential_code) > 200:
+                response = potential_code
+        else:
+            logger.warning('LLM response contains no code indicators')
+            return ''
     # Remove markdown code blocks if present
     if '```python' in response:
         response = response.split('```python')[1]
@@ -608,8 +624,13 @@ class Agent:
             response = _call_llm(prompt, temperature=temperature)
             new_strategy = _parse_llm_response(response)
 
-            if not new_strategy or len(new_strategy) < 100:
+            if not new_strategy or len(new_strategy) < 1500:
                 logger.warning('LLM returned invalid response, skipping')
+                return
+
+            # Validate required functions are present
+            if 'def generate_signals' not in new_strategy or 'def get_position_size' not in new_strategy:
+                logger.warning('LLM response missing required functions')
                 return
 
             # 5. Auto-fix common LLM errors (e.g., get_ta_column(safe_bbands(...)) -> safe_bbands(...)['BBU'])
@@ -663,14 +684,14 @@ class Agent:
 
             # 7. Compare and decide
             # Detect crash: sharpe=0.0 with no trades and no dd indicates crash
-            rejection_reason = metrics.get('rejection_reason', '')
+            rejection_reason = metrics.get('rejection_reason') or ''
             is_crash = (
-                sharpe_wfv == -float('inf') 
+                sharpe_wfv == -float('inf')
                 or rejection_reason.startswith('crash:')
                 or rejection_reason.startswith('validation_failed:')
-            )   
+            )
             is_improvement = sharpe_wfv > self.best_sharpe
-            rejection_reason = metrics.get('rejection_reason', '')
+            rejection_reason = metrics.get('rejection_reason') or ''
 
             if is_crash:
                 sharpe_wfv = -float('inf')
