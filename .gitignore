@@ -1,0 +1,36 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+worktrees/
+results/
+queue/
+
+# Agent prompt files (generated per-session by launchers)
+CLAUDE.md
+AGENTS.md
+
+# Experimental code/artifacts
+dev/
+
+# Results file
+results.tsv
+
+# ============================================
+# Autoresearch Trading
+# ============================================
+.env                    # Credenciales (NUNCA commitear)
+experiments.db          # SQLite database
+best_strategy.py        # Auto-generated
+logs/                   # Log files
+*.log
+.pytest_cache/
+.mypy_cache/
+autoresearch_trading/.env
+autoresearch-trading/.env

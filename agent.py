@@ -1,0 +1,597 @@
+# Autoresearch Trading Agent - Main Loop.
+# Fixed module - DO NOT modify.
+#
+# Loop:
+# 1. Read current strategy.py
+# 2. Read last N experiments from experiments.db
+# 3. Build prompt with program.md + strategy.py + history
+# 4. Call LLM -> get new strategy.py
+# 5. Write new strategy.py
+# 6. Run backtest.py (walk-forward)
+# 7. Compare sharpe_wfv with best so far
+# 8. If improved -> save as best_strategy.py + log success
+#    If not -> revert strategy.py + log discard
+# 9. Sleep (GPU cooldown)
+# 10. Repeat
+# Supports --max-experiments N and --duration-hours H for bounded runs.
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import os
+import shutil
+import sqlite3
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Optional
+
+import backtest
+import data
+import monitor
+from dotenv import load_dotenv
+from loguru import logger
+from utils import setup_logging
+
+load_dotenv()
+
+# ─── LLM Config (OpenRouter only) ─────────────────────────────────────────────
+LLM_TIMEOUT = int(os.getenv('LLM_TIMEOUT', 120))  # seconds
+LLM_MODEL = os.getenv('LLM_MODEL', 'openai/gpt-oss-120b:free')
+OPENROUTER_API_KEY = os.getenv('OPENROUTER_API_KEY', '')
+
+if not OPENROUTER_API_KEY:
+    raise ValueError('OPENROUTER_API_KEY is required')
+
+# ─── Agent Config ────────────────────────────────────────────────────────────────
+EXPERIMENT_COOLDOWN = int(os.getenv('EXPERIMENT_COOLDOWN', 60))  # seconds
+N_LAST_EXPERIMENTS = 10
+ASSETS = ['EURUSD', 'GBPUSD', 'USDJPY', 'XAUUSD', 'BTC/USDT', 'ETH/USDT', 'SOL/USDT']
+DEFAULT_BARS = 10000
+
+# ─── Validation constraints (must match backtest.py) ────────────────────────────
+CONSTRAINT_MIN_SHARPE_WFV = 0.0
+CONSTRAINT_MAX_DRAWDOWN = 0.15
+CONSTRAINT_MIN_TRADES = 200
+
+
+def _get_llm_client():
+    '''Get OpenAI-compatible LLM client (OpenRouter only).'''
+    from openai import OpenAI
+    return OpenAI(
+        base_url='https://openrouter.ai/api/v1',
+        api_key=OPENROUTER_API_KEY,
+    )
+
+
+def _load_strategy_module(strategy_path: str = 'strategy.py'):
+    '''Dynamically load strategy module.'''
+    spec = importlib.util.spec_from_file_location('strategy', strategy_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _compute_hash(strategy_code: str) -> str:
+    '''Compute short hash of strategy code.'''
+    return hashlib.sha256(strategy_code.encode()).hexdigest()[:8]
+
+
+def _read_file(path: str) -> str:
+    '''Read file contents.'''
+    with open(path, 'r', encoding='utf-8') as f:
+        return f.read()
+
+
+def _write_file(path: str, content: str) -> None:
+    '''Write file contents.'''
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(content)
+
+
+def _build_prompt(program_md: str, strategy_code: str, history: str, best_sharpe: float, avg_recent_sharpe: float, consecutive_no_improve: int = 0) -> str:
+    '''Build prompt for LLM with explicit constraints and context.'''
+    exploration_instruction = ''
+    if consecutive_no_improve >= 10:
+        exploration_instruction = '''
+EXPLORATION MODE: The current approach has stagnated. Try a RADICALLY different strategy:
+- If using trend-following, try mean-reversion (RSI extremes, Bollinger bounce)
+- If using EMA crossover, try breakout (Donchian channels, ATR expansion)
+- If using momentum, try carry/volatility regime switching
+- Change at least 2 core indicators, not just parameters
+'''
+
+    return f'''You are an expert quantitative trading researcher. Your goal is to improve a trading strategy.
+
+## Validation constraints (ALL must pass or strategy is DISCARDED)
+- sharpe_wfv > {CONSTRAINT_MIN_SHARPE_WFV}   (mean OOS Sharpe - 0.5 * std, across 6 walk-forward windows)
+- avg_max_drawdown < {CONSTRAINT_MAX_DRAWDOWN}  (15%)
+- total_trades >= {CONSTRAINT_MIN_TRADES}       (across all assets and windows)
+
+## Current best Sharpe WFV achieved: {best_sharpe:.4f}
+## Average Sharpe WFV of last 10 experiments: {avg_recent_sharpe:.4f}
+
+## Current strategy.py
+```python
+{strategy_code}
+```
+
+## Recent experiment history (newest first)
+{history}
+
+## Human instructions (program.md)
+{program_md}
+
+## Task
+Study the failure patterns in the history and make targeted improvements to beat the current best Sharpe WFV of {best_sharpe:.4f}.
+
+## CRITICAL ERRORS TO AVOID (strategy is DISCARED if triggered):
+
+1. `result.empty` on a DICT — ta.stoch() and ta.macd() return dict, NOT DataFrame. Using `.empty` on dict → CRASH.
+2. `ta.highest()` or `ta.lowest()` — these do NOT exist in pandas_ta. Use `rolling().max()` / `rolling().min()` instead.
+3. Wrong parameter names: `safe_bbands(df.close, n=20)` is WRONG (param is `length=`, not `n=`). `safe_stoch(df, k=14)` is WRONG (param is `length=`, not `k=`).
+4. Hardcoded column names like `df['BBL_20_2.0']` or `df['%K']` — CRASH because names vary by pandas_ta version. ALWAYS use `get_ta_column(result, 'BBL')`.
+
+## IMPORTANT TIPS:
+- The strategy runs on 7 assets: EURUSD, GBPUSD, USDJPY, XAUUSD, BTC/USDT, ETH/USDT, SOL/USDT (M15 bars)
+- Signals must include 0 (flat) — a strategy always long or short inflates drawdown
+- Use proper crossover logic (signal changes), not just EMA relationship
+- If total_trades < 200 → loosen entry conditions or reduce lookback periods
+- If drawdown >= 0.15 → add exit conditions, tighten stops, or add flat zones
+- If sharpe_wfv < 0 → focus on reducing noise in signals (filter false entries)
+- Available indicators: pandas_ta (ta.ema, ta.rsi, ta.atr, ta.macd, ta.bbands, ta.stoch, ta.adx, etc.)
+- CRITICAL: When using pandas_ta indicators that return multiple columns (e.g., bbands, adx), use the helper functions from utils.py: get_ta_column() for safe column access and safe_bbands() for Bollinger Bands. pandas_ta column names vary by version (e.g., 'BBU_20_2.0' vs 'BBU_20_2'), so always use prefix matching via get_ta_column() instead of hardcoding column names.
+- CRITICAL: For Stochastic (stoch), ALWAYS use safe_stoch() from utils.py which returns dict with 'STOCHk' and 'STOCHd' keys. NEVER use hardcoded column names like '%K' or '%D' — pandas_ta generates 'STOCHk_14_3_3' and 'STOCHd_14_3_3'.
+- CRITICAL: When shifting boolean Series, use make_shift_mask() from utils.py instead of .shift().fillna(False) to avoid pandas FutureWarning.
+- PROGRESS IS PROGRESS: Improving from sharpe_wfv=-4.0 to -2.0 is valid progress. When stuck, don't just tweak parameters — try fundamentally different approaches.
+
+## Helper function signatures (IMPORTANT):
+- safe_bbands(df, length=20, std=2.0) → pass the full DataFrame, NOT just the close Series. Also accepts close Series directly.
+- safe_stoch(df, length=14, smooth_k=3, smooth_d=3) → pass the full DataFrame. Also accepts high, low, close as separate Series.
+- get_ta_column(df, prefix) → use for safe column access from pandas_ta output
+- make_shift_mask(series, shift_n, fill_value=False) → use instead of .shift().fillna(False)
+
+## Strategy Archetypes (for inspiration when stuck):
+- **Trend Following**: EMA crossover + ADX filter + ATR trailing stop
+- **Mean Reversion**: RSI extremes + Bollinger Bands + volatility contraction
+- **Breakout**: Donchian channels + volume surge + ATR expansion
+- **Momentum**: Rate of change + volume confirmation + regime filter
+
+{exploration_instruction}
+
+Return ONLY the complete strategy.py code. No explanations, no markdown, no comments outside the code.
+The code MUST define: PARAMS dict, generate_signals(df) -> pd.Series, get_position_size(capital, price, atr) -> float
+'''
+
+
+def _call_llm(prompt: str, temperature: float = 0.7) -> str:
+    '''Call LLM and return response with timeout.'''
+    client = _get_llm_client()
+    try:
+        response = client.chat.completions.create(
+            model=LLM_MODEL,
+            messages=[
+                {'role': 'system', 'content': 'You are an expert quantitative trading researcher. Output only valid Python code.'},
+                {'role': 'user', 'content': prompt},
+            ],
+            temperature=temperature,
+            max_tokens=5000,
+            timeout=LLM_TIMEOUT,
+        )
+        msg = response.choices[0].message
+        content = msg.content
+        # Handle reasoning models (minimax-m1, deepseek-r1)
+        if content is None and hasattr(msg, 'reasoning') and msg.reasoning:
+            reasoning_text = msg.reasoning
+            if isinstance(reasoning_text, str):
+                content = reasoning_text
+            elif hasattr(reasoning_text, 'reasoning_text'):
+                content = str(reasoning_text.reasoning_text)
+            elif isinstance(reasoning_text, list) and reasoning_text:
+                for item in reasoning_text:
+                    if hasattr(item, 'text'):
+                        content = item.text
+                        break
+        if content is None:
+            logger.error('LLM returned None content')
+            return ''
+        return content
+    except Exception as e:
+        logger.error(f'LLM call failed: {e}')
+        raise
+
+
+def _parse_llm_response(response: str) -> str:
+    '''Extract Python code from LLM response, stripping markdown fences.'''
+    if not response:
+        return ''
+    # Remove markdown code blocks if present
+    if '```python' in response:
+        response = response.split('```python')[1]
+    elif '```' in response:
+        parts = response.split('```')
+        response = parts[1] if len(parts) > 1 else parts[0]
+    # Remove remaining fence markers
+    if response.startswith('```'):
+        response = response[3:]
+    if response.endswith('```'):
+        response = response[:-3]
+    # Remove 'strategy.py' header or similar
+    for prefix in ['strategy.py', 'python']:
+        if response.lstrip().startswith(prefix):
+            response = response.lstrip()[len(prefix):]
+    return response.strip()
+
+
+def run_experiment(
+    experiment_id: str,
+    strategy_code: str,
+    data_cache: dict,
+) -> dict:
+    '''Run single experiment: backtest strategy code. Returns metrics dict.'''
+    tmp_path = f'_tmp_strategy_{experiment_id}.py'
+    _write_file(tmp_path, strategy_code)
+    try:
+        module = _load_strategy_module(tmp_path)
+        metrics = backtest.run_walk_forward_backtest(module, data_cache)
+        metrics['strategy_hash'] = _compute_hash(strategy_code)
+        return metrics
+    except SyntaxError as e:
+        logger.error(f'Experiment {experiment_id} syntax error: {e}')
+        return {'is_valid': False, 'rejection_reason': f'syntax_error: {e}', 'sharpe_wfv': -float('inf')}
+    except Exception as e:
+        logger.error(f'Experiment {experiment_id} crashed: {e}')
+        return {'is_valid': False, 'rejection_reason': f'crash: {e}', 'sharpe_wfv': -float('inf')}
+    finally:
+        Path(tmp_path).unlink(missing_ok=True)
+
+
+class Agent:
+    '''Main autoresearch agent loop.'''
+
+    def __init__(
+        self,
+        strategy_path: str = 'strategy.py',
+        program_path: str = 'program.md',
+        db_path: str = 'experiments.db',
+        best_path: str = 'best_strategy.py',
+        max_experiments: Optional[int] = None,
+        duration_hours: Optional[float] = None,
+    ):
+        self.strategy_path = strategy_path
+        self.program_path = program_path
+        self.db_path = db_path
+        self.best_path = best_path
+        self.max_experiments = max_experiments
+        self.duration_hours = duration_hours
+
+        # State — best_sharpe loaded from DB so restarts don't regress
+        self.best_sharpe = self._load_best_sharpe_from_db()
+        self.experiment_count = self._get_next_experiment_number()
+        self.consecutive_no_improve = 0  # Track how many experiments failed to improve best_sharpe
+        self.last_strategy = ''
+        self.start_time = datetime.now(timezone.utc)
+        logger.info(f'Agent initialized — best_sharpe from DB: {self.best_sharpe:.4f}, next experiment: {self.experiment_count}')
+
+    def _load_best_sharpe_from_db(self) -> float:
+        '''Load best sharpe_wfv from previous experiments so restarts don't lose progress.'''
+        if not os.path.exists(self.db_path):
+            return -float('inf')
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cur = conn.cursor()
+            cur.execute("SELECT MAX(sharpe_wfv) FROM experiments WHERE sharpe_wfv IS NOT NULL AND status != 'crash'")
+            row = cur.fetchone()
+            conn.close()
+            if row and row[0] is not None:
+                return float(row[0])
+        except Exception as e:
+            logger.warning(f'Could not load best_sharpe from DB: {e}')
+        return -float('inf')
+
+    def _get_next_experiment_number(self) -> int:
+        '''Get next experiment number from database.'''
+        if os.path.exists(self.db_path):
+            try:
+                conn = sqlite3.connect(self.db_path)
+                cur = conn.cursor()
+                cur.execute('SELECT MAX(CAST(SUBSTR(experiment_id, 5) AS INTEGER)) FROM experiments')
+                row = cur.fetchone()
+                conn.close()
+                if row and row[0] is not None:
+                    return row[0] + 1
+            except Exception:
+                pass
+        return 0
+
+    def _get_avg_recent_sharpe(self, limit: int = 10) -> float:
+        '''Get average sharpe_wfv of last N non-crash experiments.'''
+        if not os.path.exists(self.db_path):
+            return -float('inf')
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT AVG(sharpe_wfv) FROM experiments "
+                    "WHERE sharpe_wfv IS NOT NULL AND status != 'crash' "
+                    "ORDER BY id DESC LIMIT ?",
+                    (limit,)
+                )
+                result = cur.fetchone()[0]
+                return float(result) if result is not None else -float('inf')
+        except Exception as e:
+            logger.warning(f'Could not get avg recent sharpe: {e}')
+            return -float('inf')
+
+    def _load_data(self) -> dict:
+        '''Load data for all assets.'''
+        logger.info('Loading market data...')
+        return data.get_multi_asset_data(ASSETS, 'M15', DEFAULT_BARS)
+
+    def _ensure_params_column(self) -> None:
+        '''Add params_summary column to experiments table if it doesn't exist.'''
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cur = conn.cursor()
+                cur.execute("PRAGMA table_info(experiments)")
+                columns = [row[1] for row in cur.fetchall()]
+                if 'params_summary' not in columns:
+                    cur.execute("ALTER TABLE experiments ADD COLUMN params_summary TEXT DEFAULT ''")
+                    logger.info('Added params_summary column to experiments table')
+        except Exception as e:
+            logger.warning(f'Could not ensure params column: {e}')
+
+    def _extract_params_summary(self, strategy_code: str) -> str:
+        '''Extract PARAMS dict from strategy code for logging.'''
+        import re
+        match = re.search(r'PARAMS\s*=\s*\{[^}]+\}', strategy_code)
+        if match:
+            return match.group(0)
+        return ''
+
+    def _validate_strategy_code(self, code: str) -> tuple[bool, str]:
+        '''Quick validation of strategy code before running backtest.'''
+        required_elements = ['generate_signals', 'get_position_size', 'PARAMS']
+        for elem in required_elements:
+            if elem not in code:
+                return False, f"Missing required element: {elem}"
+
+        # Check for incorrect helper usage patterns that cause crashes
+        import re
+        # Pattern 1: safe_bbands called with just 'close' variable (Series) instead of DataFrame
+        if re.search(r'safe_bbands\s*\(\s*close\s*[,)]', code):
+            return False, "safe_bbands(close) is wrong - pass the full DataFrame, not just the close Series"
+        # Pattern 2: safe_stoch called with wrong argument order
+        if re.search(r'safe_stoch\s*\(\s*close\s*,', code):
+            return False, "safe_stoch(close, ...) is wrong - pass the full DataFrame or (high, low, close) as separate args"
+        # Pattern 3: Using %K or %D directly (pandas_ta uses STOCHk, STOCHd)
+        if re.search(r"['\"]%[KD]['\"]", code):
+            return False, "Column name '%K' or '%D' is wrong - pandas_ta uses 'STOCHk' and 'STOCHd'"
+
+        # Syntax check
+        try:
+            compile(code, '<strategy>', 'exec')
+        except SyntaxError as e:
+            return False, f"Syntax error: {e}"
+
+        return True, "OK"
+
+    def _get_history(self) -> str:
+        '''Get recent experiment history with richer context.'''
+        df = monitor.get_last_experiments(self.db_path, N_LAST_EXPERIMENTS)
+        if df.empty:
+            return 'No experiments yet.'
+
+        lines = []
+        for _, row in df.iterrows():
+            status = 'PASS' if row['is_valid'] else 'FAIL'
+            exp_id = row['experiment_id']
+            sharpe = row.get('sharpe_wfv') or 0.0
+            dd = row.get('avg_max_drawdown') or 0.0
+            trades = row.get('total_trades') or 0
+            reason = row.get('rejection_reason') or ''
+            params = row.get('params_summary', '') or ''
+            params_str = f' | {params}' if params else ''
+            reason_str = f' | reason: {reason}' if reason else ''
+            lines.append(
+                f'- {exp_id}: sharpe_wfv={sharpe:.3f} dd={dd:.3f} trades={trades} [{status}]{params_str}{reason_str}'
+            )
+
+        return '\n'.join(lines)
+
+    def _save_best(self, strategy_code: str) -> None:
+        '''Save current strategy.py as best.'''
+        shutil.copy(self.strategy_path, self.best_path)
+        logger.info(f'New best strategy saved → {self.best_path} (Sharpe={self.best_sharpe:.4f})')
+
+    def _revert(self) -> None:
+        '''Revert to last working strategy.'''
+        if self.last_strategy:
+            _write_file(self.strategy_path, self.last_strategy)
+            logger.info('Strategy reverted to previous version')
+
+    def _should_stop(self) -> bool:
+        '''Check if agent should stop.'''
+        if self.max_experiments and self.experiment_count >= self.max_experiments:
+            logger.info(f'Reached max experiments ({self.max_experiments}), stopping.')
+            return True
+        if self.duration_hours:
+            elapsed = (datetime.now(timezone.utc) - self.start_time).total_seconds() / 3600
+            if elapsed >= self.duration_hours:
+                logger.info(f'Reached duration limit ({self.duration_hours}h), stopping.')
+                return True
+        return False
+
+    def _run(self) -> None:
+        '''Execute single iteration of the loop.'''
+        experiment_id = f'exp_{self.experiment_count:04d}'
+        logger.info(f'=== Starting {experiment_id} (best so far: {self.best_sharpe:.4f}) ===')
+
+        # 0. Ensure params column exists
+        self._ensure_params_column()
+
+        # 1. Read strategy
+        strategy_code = _read_file(self.strategy_path)
+        self.last_strategy = strategy_code
+
+        # 2. Get history
+        history = self._get_history()
+
+        # 3. Build prompt with avg_recent_sharpe context + exploration mode if stuck
+        avg_recent = self._get_avg_recent_sharpe(limit=10)
+        program_md = _read_file(self.program_path)
+        prompt = _build_prompt(program_md, strategy_code, history, self.best_sharpe, avg_recent, self.consecutive_no_improve)
+
+        # 4. Call LLM with temperature based on stagnation
+        logger.info('Calling LLM...')
+        if self.consecutive_no_improve < 5:
+            temperature = 0.7   # Exploitation
+        elif self.consecutive_no_improve < 15:
+            temperature = 0.9   # Moderate exploration
+        else:
+            temperature = 1.1   # Radical exploration
+        response = _call_llm(prompt, temperature=temperature)
+        new_strategy = _parse_llm_response(response)
+
+        if not new_strategy or len(new_strategy) < 100:
+            logger.warning('LLM returned invalid response, skipping')
+            return
+
+        # 5. Write new strategy
+        _write_file(self.strategy_path, new_strategy)
+
+        # 5b. Pre-backtest validation
+        is_valid_code, validation_msg = self._validate_strategy_code(new_strategy)
+        if not is_valid_code:
+            logger.warning(f'Strategy validation failed: {validation_msg}')
+            metrics = {
+                'is_valid': False,
+                'rejection_reason': f'validation_failed: {validation_msg}',
+                'sharpe_wfv': -float('inf'),
+                'avg_max_drawdown': 0.0,
+                'total_trades': 0,
+                'experiment_id': experiment_id,
+                'timestamp': datetime.now(timezone.utc).isoformat(),
+            }
+            status = 'crash'
+            sharpe_wfv = -float('inf')
+            self.consecutive_no_improve += 1
+        else:
+            # 6. Run backtest
+            logger.info('Running backtest...')
+            metrics = run_experiment(experiment_id, new_strategy, self.data_cache)
+            metrics['experiment_id'] = experiment_id
+            metrics['timestamp'] = datetime.now(timezone.utc).isoformat()
+
+            is_valid = metrics.get('is_valid', False)
+            sharpe_wfv = metrics.get('sharpe_wfv', 0.0) or 0.0
+
+            logger.info(
+                f'{experiment_id} → sharpe_wfv={sharpe_wfv:.4f} '
+                f'dd={metrics.get("avg_max_drawdown", 0):.3f} '
+                f'trades={metrics.get("total_trades", 0)} '
+                f'valid={is_valid}'
+            )
+
+            # 7. Compare and decide
+            # Detect crash: sharpe=0.0 with no trades and no dd indicates crash
+            is_crash = (sharpe_wfv == 0.0 and metrics.get('total_trades', 0) == 0 and metrics.get('avg_max_drawdown', 0.0) == 0.0)
+            is_improvement = sharpe_wfv > self.best_sharpe
+            if is_crash:
+                sharpe_wfv = -float('inf')
+                status = 'crash'
+                self._revert()
+                self.consecutive_no_improve += 1
+            elif is_improvement:
+                self.best_sharpe = sharpe_wfv
+                self._save_best(new_strategy)
+                status = 'keep'
+                self.consecutive_no_improve = 0  # Reset on improvement
+                # Reset monitor's consecutive_losses since we improved
+                mon = monitor.get_monitor()
+                mon.update_metrics(consecutive_losses=0)
+            else:
+                self._revert()
+                status = 'discard'
+                self.consecutive_no_improve += 1
+
+        # 8. Log to database with params_summary
+        params_summary = self._extract_params_summary(new_strategy)
+        monitor.log_experiment(
+            db_path=self.db_path,
+            experiment_id=experiment_id,
+            metrics=metrics,
+            strategy_hash=_compute_hash(new_strategy),
+            description=f'sharpe_wfv={sharpe_wfv:.4f}',
+            status=status,
+        )
+        # Update params_summary via direct SQL (monitor.py doesn't support it)
+        if params_summary:
+            try:
+                with sqlite3.connect(self.db_path) as conn:
+                    cur = conn.cursor()
+                    cur.execute(
+                        "UPDATE experiments SET params_summary = ? WHERE experiment_id = ?",
+                        (params_summary, experiment_id)
+                    )
+                    conn.commit()
+            except Exception as e:
+                logger.warning(f'Could not update params_summary: {e}')
+
+        # 9. Update monitor
+        mon = monitor.get_monitor()
+        mon.record_experiment(sharpe_wfv, is_valid_code and metrics.get('is_valid', False))
+        mon.report_every_n_experiments(n=10)
+
+        self.experiment_count += 1
+
+    def start(self) -> None:
+        '''Start the main loop.'''
+        logger.info('=== Autoresearch Agent Starting ===')
+        monitor.init_db(self.db_path)
+        logger.info('Loading data for first iteration...')
+        self.data_cache = self._load_data()
+
+        while True:
+            try:
+                if self._should_stop():
+                    break
+                self._run()
+                logger.info(f'Sleeping {EXPERIMENT_COOLDOWN}s...')
+                time.sleep(EXPERIMENT_COOLDOWN)
+            except KeyboardInterrupt:
+                logger.info('Keyboard interrupt received, stopping...')
+                break
+            except Exception as e:
+                logger.error(f'Unexpected error in main loop: {e}')
+                logger.info('Waiting 30s before retry...')
+                time.sleep(30)
+
+
+def main():
+    setup_logging()
+    parser = argparse.ArgumentParser(description='Autoresearch Trading Agent')
+    parser.add_argument('--strategy', default='strategy.py')
+    parser.add_argument('--program', default='program.md')
+    parser.add_argument('--db', default='experiments.db')
+    parser.add_argument('--best', default='best_strategy.py')
+    parser.add_argument('--max-experiments', type=int, default=None)
+    parser.add_argument('--duration-hours', type=float, default=None)
+
+    args = parser.parse_args()
+    agent = Agent(
+        strategy_path=args.strategy,
+        program_path=args.program,
+        db_path=args.db,
+        best_path=args.best,
+        max_experiments=args.max_experiments,
+        duration_hours=args.duration_hours,
+    )
+    agent.start()
+
+
+if __name__ == '__main__':
+    main()
