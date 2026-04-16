@@ -98,6 +98,7 @@ def get_position_size(capital: float, price: float, atr: float) -> float:
 
 5. **Donchian/canales** — NO uses `ta.donchian()` (no existe en pandas_ta).
    - ✅ CORRECTO: `rolling(window=n).max().shift(1)`
+   
 6. Uso de safe_bbands().
 ```python
 # ✅ CORRECTO — safe_bbands() retorna un dict, acceder con []

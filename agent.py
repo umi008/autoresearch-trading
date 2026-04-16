@@ -92,17 +92,39 @@ def _write_file(path: str, content: str) -> None:
         f.write(content)
 
 
-def _build_prompt(program_md: str, strategy_code: str, history: str, best_sharpe: float, avg_recent_sharpe: float, consecutive_no_improve: int = 0) -> str:
+def _categorize_error(rejection_reason: str) -> str:
+    '''Categorize error into a general type for crash tracking.'''
+    reason_lower = rejection_reason.lower()
+    if 'syntax_error' in reason_lower or 'syntax' in reason_lower:
+        return 'syntax_error'
+    if 'validation_failed' in reason_lower:
+        if 'safe_bbands' in reason_lower or 'close' in reason_lower:
+            return 'wrong_indicator_params'
+        if 'safe_stoch' in reason_lower:
+            return 'wrong_indicator_params'
+        if '%k' in reason_lower or '%d' in reason_lower:
+            return 'wrong_column_names'
+        return 'validation_failed'
+    if 'crash' in reason_lower or 'error' in reason_lower:
+        return 'runtime_crash'
+    if 'empty' in reason_lower:
+        return 'empty_result'
+    return 'unknown_error'
+
+
+def _build_prompt(program_md: str, strategy_code: str, history: str, best_sharpe: float, avg_recent_sharpe: float, consecutive_no_improve: int = 0, crash_warning: str = '') -> str:
     '''Build prompt for LLM with explicit constraints and context.'''
     exploration_instruction = ''
     if consecutive_no_improve >= 10:
         exploration_instruction = '''
-EXPLORATION MODE: The current approach has stagnated. Try a RADICALLY different strategy:
-- If using trend-following, try mean-reversion (RSI extremes, Bollinger bounce)
-- If using EMA crossover, try breakout (Donchian channels, ATR expansion)
-- If using momentum, try carry/volatility regime switching
-- Change at least 2 core indicators, not just parameters
+ EXPLORATION MODE: The current approach has stagnated. Try a RADICALLY different strategy:
+ - If using trend-following, try mean-reversion (RSI extremes, Bollinger bounce)
+ - If using EMA crossover, try breakout (Donchian channels, ATR expansion)
+ - If using momentum, try carry/volatility regime switching
+ - Change at least 2 core indicators, not just parameters
 '''
+    if crash_warning:
+        exploration_instruction += f'\n{crash_warning}\n'
 
     return f'''You are an expert quantitative trading researcher. Your goal is to improve a trading strategy.
 
@@ -226,6 +248,87 @@ def _parse_llm_response(response: str) -> str:
     return response.strip()
 
 
+def _auto_fix_common_errors(code: str) -> str:
+    '''Fix common LLM errors: get_ta_column(safe_bbands/stoch(...), key) -> dict[key].'''
+    import re
+
+    def _find_matching_paren(text: str, open_pos: int) -> int:
+        '''Find position of matching closing paren for the '(' at open_pos.'''
+        depth = 1
+        i = open_pos + 1
+        while i < len(text) and depth > 0:
+            if text[i] == '(':
+                depth += 1
+            elif text[i] == ')':
+                depth -= 1
+            i += 1
+        return i - 1 if depth == 0 else -1
+
+    def _fix_get_ta_with_func(code: str, func_name: str) -> str:
+        '''Fix get_ta_column(func_name(...), 'key') -> func_name(...)['key'].'''
+        pattern = rf"get_ta_column\s*\(\s*{func_name}\s*\("
+        idx = 0
+        while idx < len(code):
+            match = re.search(pattern, code[idx:])
+            if not match:
+                break
+            start = idx + match.start()
+            # Find the opening paren of get_ta_column
+            gta_open = code.index('(', start)
+            # Find its matching closing paren (end of entire get_ta_column(...) call)
+            gta_close = _find_matching_paren(code, gta_open)
+            if gta_close == -1:
+                break
+            # Extract the full content inside get_ta_column(...)
+            inner = code[gta_open + 1:gta_close]
+            # inner should be like: safe_bbands(df, length=20), 'BBU'
+            # Find the closing paren of func_name inside inner
+            func_open = inner.index('(')
+            func_close = _find_matching_paren(inner, func_open)
+            if func_close == -1:
+                break
+            func_args = inner[func_open + 1:func_close]
+            # After func_close, look for comma + key
+            after_func = inner[func_close + 1:].strip()
+            if not after_func.startswith(','):
+                idx = start + 1
+                continue
+            key_part = after_func[1:].strip()
+            key_match = re.match(r"['\"]([^'\"]+)['\"]", key_part)
+            if not key_match:
+                idx = start + 1
+                continue
+            key = key_match.group(1)
+            old_expr = code[start:gta_close + 1]
+            replacement = f"{func_name}({func_args})['{key}']"
+            code = code.replace(old_expr, replacement, 1)
+            idx = start + len(replacement)
+        return code
+    
+    def _auto_fix_two_step_bbands(code: str) -> str:
+        """Fix: bb = safe_bbands(...) \n get_ta_column(bb, 'KEY') -> bb['KEY']"""
+        import re
+        # Encuentra variables asignadas desde safe_bbands o safe_stoch
+        assign_pattern = r'(\w+)\s*=\s*(safe_bbands|safe_stoch)\s*\('
+        var_names = set(re.findall(assign_pattern, code))
+        safe_vars = {var for var, _ in var_names}
+        
+        for var in safe_vars:
+            # get_ta_column(var, 'KEY') -> var['KEY']
+            code = re.sub(
+                rf"get_ta_column\s*\(\s*{var}\s*,\s*['\"](\w+)['\"]\s*\)",
+                rf"{var}['\1']",
+                code
+            )
+        return code
+
+    # En _auto_fix_common_errors, añade al final:
+    code = _fix_get_ta_with_func(code, 'safe_bbands')
+    code = _fix_get_ta_with_func(code, 'safe_stoch')
+    code = _auto_fix_two_step_bbands(code)
+    return code
+
+
 def run_experiment(
     experiment_id: str,
     strategy_code: str,
@@ -274,6 +377,9 @@ class Agent:
         self.consecutive_no_improve = 0  # Track how many experiments failed to improve best_sharpe
         self.last_strategy = ''
         self.start_time = datetime.now(timezone.utc)
+        # Crash tracking — consecutive crashes by error category
+        self._crash_counts: dict[str, int] = {}  # error_category -> count
+        self._last_error_category: str = ''       # Track last error for comparison
         logger.info(f'Agent initialized — best_sharpe from DB: {self.best_sharpe:.4f}, next experiment: {self.experiment_count}')
 
     def _load_best_sharpe_from_db(self) -> float:
@@ -370,6 +476,13 @@ class Agent:
         # Pattern 3: Using %K or %D directly (pandas_ta uses STOCHk, STOCHd)
         if re.search(r"['\"]%[KD]['\"]", code):
             return False, "Column name '%K' or '%D' is wrong - pandas_ta uses 'STOCHk' and 'STOCHd'"
+        # Detecta el patrón de 2 pasos antes de que llegue al backtest
+        import re
+        bb_vars = set(re.findall(r'(\w+)\s*=\s*safe_bbands\s*\(', code))
+        bb_vars |= set(re.findall(r'(\w+)\s*=\s*safe_stoch\s*\(', code))
+        for var in bb_vars:
+            if re.search(rf'get_ta_column\s*\(\s*{var}\s*,', code):
+                return False, f"get_ta_column({var}, ...) is wrong — {var} is a dict from safe_bbands/safe_stoch, use {var}['KEY'] instead"
 
         # Syntax check
         try:
@@ -440,36 +553,80 @@ class Agent:
         # 2. Get history
         history = self._get_history()
 
-        # 3. Build prompt with avg_recent_sharpe context + exploration mode if stuck
+        # 3. Build crash warning if same error is repeating
+        crash_warning = ''
+        if self._last_error_category and self._crash_counts.get(self._last_error_category, 0) > 3:
+            crash_warning = (
+                f'⚠️ CRASH CHAIN DETECTED: Last 4+ experiments failed with the same error type '
+                f'({self._last_error_category}). YOU MUST CHANGE INDICATORS/STRATEGY TYPE. '
+                f'Do NOT keep tweaking the same failing approach.'
+            )
+            logger.warning(f'Crash chain warning: {self._last_error_category} x{self._crash_counts[self._last_error_category]}')
+
+        # 3b. Detect zero-trade streak
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT total_trades FROM experiments "
+                    "ORDER BY id DESC LIMIT ?",
+                    (N_LAST_EXPERIMENTS,)
+                )
+                recent_trades = [row[0] or 0 for row in cur.fetchall()]
+                recent_zero_trades = sum(1 for t in recent_trades if t == 0)
+            if recent_zero_trades >= 3:
+                crash_warning += (
+                    "\n⚠️ ZERO TRADES: Los últimos 3+ experimentos generaron 0 trades. "
+                    "Los filtros son DEMASIADO RESTRICTIVOS. SIMPLIFICA: quita ADX, quita squeeze filter, "
+                    "usa solo RSI o EMA básico. El objetivo es generar señales, no protegerse de todas.\n"
+                )
+                logger.warning(f'Zero-trade streak detected: {recent_zero_trades} of last {N_LAST_EXPERIMENTS} experiments had 0 trades')
+        except Exception as e:
+            logger.warning(f'Could not check zero-trade streak: {e}')
+
+        # 4. Build prompt with avg_recent_sharpe context + exploration mode if stuck
         avg_recent = self._get_avg_recent_sharpe(limit=10)
-        program_md = _read_file(self.program_path)
-        prompt = _build_prompt(program_md, strategy_code, history, self.best_sharpe, avg_recent, self.consecutive_no_improve)
 
-        # 4. Call LLM with temperature based on stagnation
-        logger.info('Calling LLM...')
-        if self.consecutive_no_improve < 5:
-            temperature = 0.7   # Exploitation
-        elif self.consecutive_no_improve < 15:
-            temperature = 0.9   # Moderate exploration
+        # Special case: exp 0000 is baseline - run backtest without LLM modification
+        if self.experiment_count == 0:
+            logger.info('=== EXP 0000: Running baseline (no LLM modification) ===')
+            new_strategy = strategy_code
+            is_valid_code = True
+            validation_msg = ''
         else:
-            temperature = 1.1   # Radical exploration
-        response = _call_llm(prompt, temperature=temperature)
-        new_strategy = _parse_llm_response(response)
+            program_md = _read_file(self.program_path)
+            prompt = _build_prompt(program_md, strategy_code, history, self.best_sharpe, avg_recent, self.consecutive_no_improve, crash_warning)
 
-        if not new_strategy or len(new_strategy) < 100:
-            logger.warning('LLM returned invalid response, skipping')
-            return
+            # 4. Call LLM with temperature based on stagnation
+            logger.info('Calling LLM...')
+            if self.consecutive_no_improve < 5:
+                temperature = 0.7   # Exploitation
+            elif self.consecutive_no_improve < 15:
+                temperature = 0.9   # Moderate exploration
+            else:
+                temperature = 1.1   # Radical exploration
+            response = _call_llm(prompt, temperature=temperature)
+            new_strategy = _parse_llm_response(response)
 
-        # 5. Write new strategy
-        _write_file(self.strategy_path, new_strategy)
+            if not new_strategy or len(new_strategy) < 100:
+                logger.warning('LLM returned invalid response, skipping')
+                return
 
-        # 5b. Pre-backtest validation
-        is_valid_code, validation_msg = self._validate_strategy_code(new_strategy)
+            # 5. Auto-fix common LLM errors (e.g., get_ta_column(safe_bbands(...)) -> safe_bbands(...)['BBU'])
+            new_strategy = _auto_fix_common_errors(new_strategy)
+
+            # 5b. Write new strategy
+            _write_file(self.strategy_path, new_strategy)
+
+            # 5c. Pre-backtest validation
+            is_valid_code, validation_msg = self._validate_strategy_code(new_strategy)
+
         if not is_valid_code:
             logger.warning(f'Strategy validation failed: {validation_msg}')
+            rejection_reason = f'validation_failed: {validation_msg}'
             metrics = {
                 'is_valid': False,
-                'rejection_reason': f'validation_failed: {validation_msg}',
+                'rejection_reason': rejection_reason,
                 'sharpe_wfv': -float('inf'),
                 'avg_max_drawdown': 0.0,
                 'total_trades': 0,
@@ -479,6 +636,14 @@ class Agent:
             status = 'crash'
             sharpe_wfv = -float('inf')
             self.consecutive_no_improve += 1
+            # Update crash tracking by error category
+            error_category = _categorize_error(rejection_reason)
+            if error_category == self._last_error_category:
+                self._crash_counts[error_category] = self._crash_counts.get(error_category, 1) + 1
+            else:
+                self._crash_counts = {error_category: 1}
+                self._last_error_category = error_category
+            logger.info(f'Validation crash tracked: {error_category} x{self._crash_counts[error_category]}')
         else:
             # 6. Run backtest
             logger.info('Running backtest...')
@@ -498,18 +663,36 @@ class Agent:
 
             # 7. Compare and decide
             # Detect crash: sharpe=0.0 with no trades and no dd indicates crash
-            is_crash = (sharpe_wfv == 0.0 and metrics.get('total_trades', 0) == 0 and metrics.get('avg_max_drawdown', 0.0) == 0.0)
+            rejection_reason = metrics.get('rejection_reason', '')
+            is_crash = (
+                sharpe_wfv == -float('inf') 
+                or rejection_reason.startswith('crash:')
+                or rejection_reason.startswith('validation_failed:')
+            )   
             is_improvement = sharpe_wfv > self.best_sharpe
+            rejection_reason = metrics.get('rejection_reason', '')
+
             if is_crash:
                 sharpe_wfv = -float('inf')
                 status = 'crash'
                 self._revert()
                 self.consecutive_no_improve += 1
+                # Update crash tracking by error category
+                error_category = _categorize_error(rejection_reason)
+                if error_category == self._last_error_category:
+                    self._crash_counts[error_category] = self._crash_counts.get(error_category, 1) + 1
+                else:
+                    self._crash_counts = {error_category: 1}
+                    self._last_error_category = error_category
+                logger.info(f'Crash tracked: {error_category} x{self._crash_counts[error_category]}')
             elif is_improvement:
                 self.best_sharpe = sharpe_wfv
                 self._save_best(new_strategy)
                 status = 'keep'
                 self.consecutive_no_improve = 0  # Reset on improvement
+                # Reset crash tracking since we improved
+                self._crash_counts = {}
+                self._last_error_category = ''
                 # Reset monitor's consecutive_losses since we improved
                 mon = monitor.get_monitor()
                 mon.update_metrics(consecutive_losses=0)
